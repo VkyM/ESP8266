@@ -1,0 +1,159 @@
+#include <ESP8266WiFi.h>
+#include <ESP8266WebServer.h>
+#include <WebSocketsServer.h>
+#include <WiFiManager.h>
+#include <EEPROM.h>
+#include <ESP8266mDNS.h>
+
+#define RELAY_ON  LOW
+#define RELAY_OFF HIGH
+
+int pins[8] = {16,5,4,0,2,14,12,13};
+
+ESP8266WebServer server(80);
+WebSocketsServer webSocket(88);
+
+// ---------------- HTML ----------------
+const char webPage[] PROGMEM = R"====(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ESP Switch</title>
+<style>
+body{font-family:Arial;text-align:center;background:#f2f2f2}
+.row{display:flex;justify-content:center;margin:10px}
+.switch{position:relative;width:50px;height:25px}
+.switch input{display:none}
+.slider{position:absolute;cursor:pointer;background:#ccc;border-radius:25px;top:0;left:0;right:0;bottom:0}
+.slider:before{content:"";position:absolute;width:21px;height:21px;background:white;border-radius:50%;top:2px;left:2px;transition:.3s}
+input:checked + .slider{background:#4CAF50}
+input:checked + .slider:before{transform:translateX(25px)}
+</style>
+</head>
+<body>
+
+<h2>ESP8266 Switch Control</h2>
+<p><b>Device IP:</b> <span id="ip">...</span></p>
+<p><a id="link" href="#">Open Device</a></p>
+
+<div id="sw"></div>
+
+<br>
+<button onclick="resetWiFi()">Reset WiFi</button>
+
+<script>
+let ws;
+
+function init(ip){
+  document.getElementById("ip").innerText = ip;
+  document.getElementById("link").href = "http://" + ip + "/";
+  document.getElementById("link").innerText = "http://" + ip + "/";
+
+  ws = new WebSocket("ws://" + ip + ":88/");
+  ws.onmessage = e => {
+    let d = JSON.parse(e.data);
+    if(d.Last){
+      d.Last.split("").forEach((v,i)=>{
+        document.getElementById("s"+i).checked = v=="1";
+      });
+    }
+  };
+}
+
+function toggle(n){
+  ws.send("switch"+(n+1)+"=" + (document.getElementById("s"+n).checked?"ON":"OFF"));
+}
+
+function resetWiFi(){
+  fetch("/reset").then(()=>alert("ESP restarting"));
+}
+
+for(let i=0;i<8;i++){
+  document.getElementById("sw").innerHTML +=
+    `<div class="row">
+     Switch ${i+1}
+     <label class="switch">
+     <input type="checkbox" id="s${i}" onchange="toggle(${i})">
+     <span class="slider"></span>
+     </label>
+     </div>`;
+}
+
+fetch("/ip").then(r=>r.text()).then(init);
+</script>
+
+</body>
+</html>
+)====";
+
+// ---------------- EEPROM ----------------
+String readStates(){
+  String s="";
+  for(int i=0;i<8;i++) s += EEPROM.read(i)=='1'?'1':'0';
+  return s;
+}
+
+// ---------------- WEBSOCKET ----------------
+void webSocketEvent(uint8_t num, WStype_t type, uint8_t *payload, size_t length){
+  if(type == WStype_TEXT){
+    String msg = (char*)payload;
+    int idx = msg.substring(6,7).toInt() - 1;
+    bool on = msg.endsWith("ON");
+
+    digitalWrite(pins[idx], on ? RELAY_ON : RELAY_OFF);
+    EEPROM.write(idx, on ? '1' : '0');
+    EEPROM.commit();
+
+    String json = "{\"Last\":\"" + readStates() + "\"}";
+    webSocket.broadcastTXT(json);
+  }
+}
+
+// ---------------- HTTP ----------------
+void handleRoot(){ server.send_P(200,"text/html",webPage); }
+void handleIP(){ server.send(200,"text/plain",WiFi.localIP().toString()); }
+void handleReset(){
+  WiFiManager wm;
+  wm.resetSettings();
+  server.send(200,"text/plain","RESET");
+  delay(1000);
+  ESP.restart();
+}
+
+// ---------------- SETUP ----------------
+void setup(){
+  Serial.begin(115200);
+  EEPROM.begin(512);
+
+  for(int i=0;i<8;i++){
+    pinMode(pins[i],OUTPUT);
+    digitalWrite(pins[i], EEPROM.read(i)=='1'?RELAY_ON:RELAY_OFF);
+  }
+
+  WiFiManager wm;
+  wm.setConfigPortalTimeout(180);
+
+  if(!wm.autoConnect("ESP-Setup","12345678")){
+    ESP.restart();
+  }
+
+  Serial.print("Connected IP: ");
+  Serial.println(WiFi.localIP());
+
+  MDNS.begin("esp-switch");
+
+  server.on("/", handleRoot);
+  server.on("/ip", handleIP);
+  server.on("/reset", handleReset);
+  server.begin();
+
+  webSocket.begin();
+  webSocket.onEvent(webSocketEvent);
+}
+
+// ---------------- LOOP ----------------
+void loop(){
+  server.handleClient();
+  webSocket.loop();
+}
